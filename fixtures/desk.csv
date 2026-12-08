@@ -1,0 +1,3 @@
+evidence,shift,ticket,stage,actor,role,observed_at,finding,note
+E17-A,day,T17,align,qiao,inspector,2026-11-30T08:03:00.000Z,clear,复核摘要
+E17-W,day,T17,weld,ren,reviewer,2026-11-30T08:04:00.000Z,clear,末项签记

@@ -1,0 +1,5 @@
+evidence,shift,ticket,stage,actor,role,observed_at,finding,note
+E17-L,day,T17,lift,lin,recorder,2026-11-30T08:01:00.000Z,clear,"构件「甲」, 编号复核
+备注含 ""双引号"" 和 🧾"
+E17-O,day,T17,observe,meng,observer,2026-11-30T08:02:00.000Z,clear,合成观察单
+E28-L,day,T28,lift,lin,recorder,2026-11-30T08:01:00.000Z,clear,下一构件材料待补
