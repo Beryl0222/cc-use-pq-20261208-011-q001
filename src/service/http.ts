@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import { RequestError } from "../ledger/contracts.js";
+import { RequestError, isDigest } from "../ledger/contracts.js";
 import type { Ledger } from "../ledger/receive.js";
 import { isId } from "../register/registry.js";
 import { reviewShift } from "../shift/review.js";
@@ -116,6 +116,91 @@ async function route(
     const intake = await ledger.ingest(id, request.iterator({ destroyOnReturn: false }));
     send(response, intake.replay ? 200 : 201, intake);
     return;
+  }
+
+  if (detail === "uploads") {
+    // /imports/{source}/uploads/{upload}[/segments|/finish|/receipt]
+    const upload = parts[3]!;
+    if (parts.length === 4) {
+      method(request, response, "POST");
+      queryKeys(url, ["total"]);
+      const totalValue = url.searchParams.get("total");
+      const total = totalValue === null ? null : safeInteger(totalValue, 0, Number.MAX_SAFE_INTEGER);
+      const receipt = await ledger.beginUpload(id, upload, total);
+      send(response, 201, { receipt });
+      return;
+    }
+    if (parts.length === 5 && parts[4] === "segments") {
+      method(request, response, "POST");
+      queryKeys(url, ["previous", "digest", "end", "seq"]);
+      if (request.headers["content-encoding"]) {
+        throw new RequestError(415, "media_type", "请上传未压缩的材料");
+      }
+      const media = request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+      if (media !== "text/csv" && media !== "application/octet-stream") {
+        throw new RequestError(415, "media_type", "分段请用 text/csv 或 application/octet-stream");
+      }
+      const previous = url.searchParams.get("previous");
+      if (previous === null) throw new RequestError(400, "segment_version", "缺少续传位置 previous");
+      if (!isDigest(previous)) {
+        throw new RequestError(400, "segment_version", "续传位置应为完整段版本");
+      }
+      const digest = url.searchParams.get("digest") ?? undefined;
+      if (digest !== undefined && !isDigest(digest)) {
+        throw new RequestError(400, "segment_digest", "段摘要格式无效");
+      }
+      if (url.searchParams.has("end") && url.searchParams.get("end") !== "1") {
+        throw new RequestError(400, "segment_finish", "end 参数只接受 1");
+      }
+      const seq = safeInteger(url.searchParams.get("seq") ?? "", 1, Number.MAX_SAFE_INTEGER);
+      const result = await ledger.appendUpload(id, upload, {
+        previous, seq, digest, end: url.searchParams.has("end"),
+      }, request.iterator({ destroyOnReturn: false }));
+      send(response, result.replay ? 200 : 201, result);
+      return;
+    }
+    if (parts.length === 5 && parts[4] === "finish") {
+      method(request, response, "POST");
+      queryKeys(url, []);
+      const result = await ledger.finishUpload(id, upload);
+      send(response, result.replay ? 200 : 201, result);
+      return;
+    }
+    if (parts.length === 5 && parts[4] === "receipt") {
+      method(request, response, "GET");
+      queryKeys(url, []);
+      send(response, 200, await ledger.uploadReceipt(id, upload));
+      return;
+    }
+    if (parts.length === 5 && parts[4] === "rows") {
+      method(request, response, "GET");
+      queryKeys(url, ["after", "limit"]);
+      const after = safeInteger(url.searchParams.get("after") ?? "0", 0, Number.MAX_SAFE_INTEGER);
+      const limit = safeInteger(url.searchParams.get("limit") ?? "20", 1, 100);
+      const view = await ledger.uploadRows(id, upload, after, limit);
+      send(response, 200, {...view, decisionCounts: summarizeEntries(view.rows)});
+      return;
+    }
+    if (parts.length === 6 && parts[4] === "raw") {
+      method(request, response, "GET");
+      queryKeys(url, ["start", "end"]);
+      const index = safeInteger(parts[5]!, 1, Number.MAX_SAFE_INTEGER);
+      const view = await ledger.uploadOriginal(id, upload, index, spanParameter(url));
+      response.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": view.bytes.length,
+        "X-Record-Start": view.span.start,
+        "X-Record-End": view.span.end,
+        "Cache-Control": "no-store",
+      });
+      response.end(view.bytes);
+      return;
+    }
+    throw new RequestError(404, "route", "入口不存在");
+  }
+
+  if (digest === "uploads" && parts.length >= 3) {
+    throw new RequestError(404, "route", "入口不存在");
   }
 
   method(request, response, "GET");

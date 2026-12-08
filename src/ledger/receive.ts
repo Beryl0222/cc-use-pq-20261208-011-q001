@@ -8,7 +8,13 @@ import { CsvParser } from "../tabular/csv.js";
 import type { CsvEvent } from "../tabular/csv.js";
 import { Documents, syncDirectory } from "./documents.js";
 import { LIMITS, RequestError } from "./contracts.js";
-import type { ImportResult, IndexedRow, IntakeLimits, Manifest } from "./contracts.js";
+import type { ImportResult, IndexedRow, IntakeLimits, Manifest, UploadReceipt, UploadState } from "./contracts.js";
+import { Sha256 } from "./sha256.js";
+import {
+  UploadStore, appendSegment, checkUploadName, closeUpload, receiptFor, startVersion, uploadFile,
+  uploadOriginal, uploadRows,
+} from "./uploads.js";
+import type { SegmentRequest, SegmentResult } from "./uploads.js";
 
 async function append(file: FileHandle, content: Buffer | string): Promise<void> {
   const bytes = typeof content === "string" ? Buffer.from(content) : content;
@@ -136,5 +142,108 @@ export class Ledger {
     } finally {
       await this.documents.discardStage(stage);
     }
+  }
+
+  private uploadStore(sourceId: string, upload: string): { source: Source; store: UploadStore } {
+    const source = this.registry.source(sourceId);
+    if (!source) throw new RequestError(404, "source_missing", "来源未登记");
+    return { source, store: new UploadStore(this.documents, uploadFile(source.id, checkUploadName(upload))) };
+  }
+
+  /** Starts or resumes a segment upload and returns its confirmed receipt. */
+  async beginUpload(sourceId: string, upload: string, total: number | null): Promise<UploadReceipt> {
+    const { source, store } = this.uploadStore(sourceId, upload);
+    if (total !== null && (!Number.isSafeInteger(total) || total < 0)) {
+      throw new RequestError(400, "upload_total", "声明的总长度无效");
+    }
+    if (total !== null && total > this.limits.uploadBytes) {
+      throw new RequestError(413, "upload_limit", "材料包超过接收字节上限");
+    }
+    const existing = await store.load(this.registry);
+    if (existing) {
+      if (existing.status !== "receiving") throw new RequestError(409, "upload_closed", "该收件已封包");
+      if (total !== null) {
+        if (existing.total !== null && existing.total !== total) {
+          throw new RequestError(409, "upload_total", "声明的总长度与收件不符");
+        }
+        existing.total = total;
+        existing.updatedAt = new Date().toISOString();
+        await store.save(existing);
+      }
+      return receiptFor(existing);
+    }
+    await store.create();
+    const state: UploadState = {
+      schema: 1,
+      registry: this.registry.fingerprint,
+      source: source.id,
+      upload,
+      status: "receiving",
+      offset: 0,
+      indexBytes: 0,
+      version: startVersion(source.id, upload),
+      parser: new CsvParser(this.limits).checkpoint(),
+      hash: new Sha256().snapshot(),
+      counts: { admitted: 0, rejected: 0, indexed: 0 },
+      problem: null,
+      segments: [],
+      rejected: [],
+      total,
+      document: null,
+      updatedAt: new Date().toISOString(),
+    };
+    await store.save(state);
+    return receiptFor(state);
+  }
+
+  async appendUpload(
+    sourceId: string,
+    upload: string,
+    request: SegmentRequest,
+    body: AsyncIterable<Uint8Array>,
+  ): Promise<SegmentResult> {
+    const { source, store } = this.uploadStore(sourceId, upload);
+    const state = await store.load(this.registry);
+    if (!state) throw new RequestError(404, "upload_missing", "未找到该收件记录");
+    return appendSegment(store, state, source, this.registry, this.limits, request, body);
+  }
+
+  async finishUpload(sourceId: string, upload: string): Promise<SegmentResult> {
+    const { store } = this.uploadStore(sourceId, upload);
+    const state = await store.load(this.registry);
+    if (!state) {
+      // An already sealed upload is simply re-confirmed.
+      const receipt = await this.documents.readUploadReceipt(store.name);
+      if (receipt.status === "receiving") throw new RequestError(404, "upload_missing", "未找到该收件记录");
+      return {
+        replay: true,
+        receipt,
+        ...(receipt.document ? { manifest: await this.documents.manifest(receipt.document) } : {}),
+      };
+    }
+    return closeUpload(store, state, this.limits);
+  }
+
+  async uploadReceipt(sourceId: string, upload: string): Promise<UploadReceipt> {
+    const { store } = this.uploadStore(sourceId, upload);
+    return this.documents.readUploadReceipt(store.name);
+  }
+
+  async uploadRows(sourceId: string, upload: string, after: number, limit: number) {
+    const { store } = this.uploadStore(sourceId, upload);
+    const state = await store.load(this.registry);
+    if (!state) {
+      const receipt = await this.documents.readUploadReceipt(store.name);
+      if (!receipt.document) throw new RequestError(404, "upload_missing", "未找到该收件记录");
+      return this.documents.page(receipt.document, after, limit);
+    }
+    return uploadRows(store, state, null, after, limit);
+  }
+
+  async uploadOriginal(sourceId: string, upload: string, index: number, expected?: { start: number; end: number }) {
+    const { store } = this.uploadStore(sourceId, upload);
+    const state = await store.load(this.registry);
+    const receipt = state ? null : await this.documents.readUploadReceipt(store.name);
+    return uploadOriginal(store, state, receipt?.document ?? null, index, expected);
   }
 }

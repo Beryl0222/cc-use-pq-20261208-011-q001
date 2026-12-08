@@ -31,6 +31,25 @@ type CsvFaultCode =
 export type CsvEvent = CsvRecord | CsvFault;
 type State = "start" | "plain" | "quoted" | "afterQuote" | "afterCr";
 
+const STATES: readonly State[] = ["start", "plain", "quoted", "afterQuote", "afterCr"];
+
+/**
+ * Every piece of parser progress at an exact byte boundary, including the
+ * bytes of any record still under construction.  Persisting it lets a
+ * resumed upload continue without replaying confirmed bytes.
+ */
+export interface CsvParserState {
+  state: State;
+  offset: number;
+  start: number;
+  fieldStart: number;
+  index: number;
+  fieldSize: number;
+  fields: string[];
+  content: string;
+  ended: boolean;
+}
+
 export interface CsvLimits {
   recordBytes: number;
   fields: number;
@@ -68,6 +87,53 @@ export class CsvParser {
 
   get retainedFieldBytes(): number {
     return this.fieldSize;
+  }
+
+  /**
+   * Captures parser progress.  `content` holds only the bytes of the field
+   * under construction, already bounded by `recordBytes`; bytes of complete
+   * records are never retained.
+   */
+  checkpoint(): CsvParserState {
+    return {
+      state: this.state,
+      offset: this.offset,
+      start: this.start,
+      fieldStart: this.fieldStart,
+      index: this.index,
+      fieldSize: this.fieldSize,
+      fields: [...this.fields],
+      content: this.content.subarray(0, this.fieldSize).toString("base64"),
+      ended: this.ended,
+    };
+  }
+
+  static restore(state: CsvParserState, limits: CsvLimits = DEFAULT_CSV): CsvParser {
+    if (!STATES.includes(state.state) ||
+        !Number.isSafeInteger(state.offset) || state.offset < 0 ||
+        !Number.isSafeInteger(state.start) || state.start < 0 || state.start > state.offset ||
+        !Number.isSafeInteger(state.fieldStart) || state.fieldStart < state.start ||
+        state.fieldStart > state.offset ||
+        !Number.isSafeInteger(state.index) || state.index < 1 ||
+        !Number.isSafeInteger(state.fieldSize) || state.fieldSize < 0 ||
+        state.fieldSize > limits.recordBytes ||
+        !Array.isArray(state.fields) || !state.fields.every(field => typeof field === "string") ||
+        typeof state.ended !== "boolean" || typeof state.content !== "string") {
+      throw new RangeError("CSV 解析进度无效");
+    }
+    const content = Buffer.from(state.content, "base64");
+    if (content.length !== state.fieldSize) throw new RangeError("CSV 解析进度与保留字节不符");
+    const parser = new CsvParser(limits);
+    parser.state = state.state;
+    parser.offset = state.offset;
+    parser.start = state.start;
+    parser.fieldStart = state.fieldStart;
+    parser.index = state.index;
+    parser.fieldSize = state.fieldSize;
+    parser.fields = [...state.fields];
+    parser.ended = state.ended;
+    content.copy(parser.content, 0);
+    return parser;
   }
 
   *push(bytes: Uint8Array): IterableIterator<CsvEvent> {

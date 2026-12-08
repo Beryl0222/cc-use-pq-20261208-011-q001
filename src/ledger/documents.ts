@@ -1,10 +1,10 @@
 import { createReadStream } from "node:fs";
-import { link, mkdir, mkdtemp, open, opendir, readFile, rename, rm } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, opendir, readFile, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { isId } from "../register/registry.js";
 import { hasCode, isDigest, RequestError } from "./contracts.js";
-import type { DocumentId, IndexedRow, Manifest, RowPage } from "./contracts.js";
+import type { DocumentId, IndexedRow, Manifest, RowPage, UploadReceipt } from "./contracts.js";
 import type { Span } from "../tabular/csv.js";
 
 function documentName(id: DocumentId): string {
@@ -23,9 +23,26 @@ export async function syncDirectory(path: string): Promise<void> {
   }
 }
 
+/** Atomically replaces a small file with fully flushed content. */
+export async function writeSynced(path: string, content: string): Promise<void> {
+  const stage = `${path}.${process.pid}.tmp`;
+  const handle = await open(stage, "wx", 0o600);
+  try {
+    await handle.writeFile(content);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await rename(stage, path);
+  await syncDirectory(join(path, ".."));
+}
+
 export class Documents {
+  readonly root: string;
   private readonly committed: string;
   private readonly staging: string;
+  private readonly uploads: string;
+  private readonly receipts: string;
   private gate: Promise<void> = Promise.resolve();
 
   constructor(
@@ -33,13 +50,18 @@ export class Documents {
     private readonly registry: string,
     private readonly catalogSize: number,
   ) {
+    this.root = root;
     this.committed = join(root, "documents");
     this.staging = join(root, "receiving");
+    this.uploads = join(root, "uploads");
+    this.receipts = join(root, "receipts");
   }
 
   async open(): Promise<void> {
     await mkdir(this.committed, { recursive: true });
     await mkdir(this.staging, { recursive: true });
+    await mkdir(this.uploads, { recursive: true });
+    await mkdir(this.receipts, { recursive: true });
     const binding = join(this.committed, "registry");
     const stage = await this.createStage();
     try {
@@ -73,24 +95,109 @@ export class Documents {
     return rm(stage, { force: true, recursive: true });
   }
 
+  /**
+   * Publishes a completed stage.  It is first moved to a private catalog name
+   * so a reader never sees a half-written document, then to its public name.
+   * An existing document always wins under the catalog lock.
+   */
   async publish(stage: string, manifest: Manifest): Promise<boolean> {
     return this.withCatalogLock(async () => {
       const destination = this.path(manifest);
+      const incoming = join(this.committed, `.incoming-${manifest.source}.${manifest.digest}.${process.pid}`);
+      await rename(stage, incoming);
       try {
-        await rename(stage, destination);
-      } catch (error) {
-        if (!hasCode(error, "EEXIST") && !hasCode(error, "ENOTEMPTY")) throw error;
+        await stat(destination);
+        await rm(incoming, { recursive: true, force: true });
         const existing = await this.manifest(manifest);
         if (existing.bytes !== manifest.bytes || existing.registry !== manifest.registry ||
             existing.status !== manifest.status) {
           throw new Error("已有原档与本次接收不一致");
         }
         return false;
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
       }
+      await rename(incoming, destination);
       await syncDirectory(this.committed);
       await syncDirectory(this.staging);
       return true;
     });
+  }
+
+  /** Publishes a directory that already lives under `uploads/`. */
+  async publishUpload(directory: string, manifest: Manifest): Promise<boolean> {
+    return this.withCatalogLock(async () => {
+      const destination = this.path(manifest);
+      const incoming = join(this.committed, `.incoming-${manifest.source}.${manifest.digest}.${process.pid}`);
+      try {
+        await rename(directory, incoming);
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
+        throw new RequestError(404, "upload_missing", "收件目录已被移除");
+      }
+      try {
+        await stat(destination);
+        await rm(incoming, { recursive: true, force: true });
+        const existing = await this.manifest(manifest);
+        if (existing.bytes !== manifest.bytes || existing.registry !== manifest.registry ||
+            existing.status !== manifest.status) {
+          throw new Error("已有原档与本次接收不一致");
+        }
+        return false;
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) throw error;
+      }
+      await rename(incoming, destination);
+      await syncDirectory(this.committed);
+      await syncDirectory(this.uploads);
+      return true;
+    });
+  }
+
+  async createUploadDirectory(directory: string): Promise<void> {
+    await mkdir(directory);
+  }
+
+  async writeUploadReceipt(name: string, receipt: UploadReceipt): Promise<void> {
+    await writeSynced(this.receiptPath(name), JSON.stringify(receipt) + "\n");
+  }
+
+  async readUploadReceipt(name: string): Promise<UploadReceipt> {
+    let raw: string;
+    try {
+      raw = await readFile(this.receiptPath(name), "utf8");
+    } catch (error) {
+      if (!hasCode(error, "ENOENT")) throw error;
+      throw new RequestError(404, "upload_missing", "未找到该收件记录");
+    }
+    const receipt = JSON.parse(raw) as UploadReceipt;
+    if (receipt.schema !== 1 || `${receipt.source}.${receipt.upload}` !== name) {
+      throw new Error("收件回执与收件编号不匹配");
+    }
+    return receipt;
+  }
+
+  uploadPath(name: string): string {
+    return join(this.uploads, name);
+  }
+
+  receiptPath(name: string): string {
+    return join(this.receipts, `${name}.json`);
+  }
+
+  async *rows(id: DocumentId): AsyncIterableIterator<IndexedRow> {
+    return yield* this.rowsAt(join(this.path(id), "index.ndjson"));
+  }
+
+  async *rowsAt(path: string): AsyncIterableIterator<IndexedRow> {
+    const input = createReadStream(path, { encoding: "utf8" });
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of lines) yield JSON.parse(line) as IndexedRow;
+    } finally {
+      lines.close();
+      input.destroy();
+    }
   }
 
   async list(): Promise<DocumentId[]> {
@@ -98,7 +205,7 @@ export class Documents {
       const result: DocumentId[] = [];
       const directory = await opendir(this.committed);
       for await (const entry of directory) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "registry") continue;
         const [source, digest, extra] = entry.name.split(".");
         if (!isId(source) || !digest || !isDigest(digest) || extra !== undefined) {
           throw new Error("档案目录中存在无法识别的目录");
@@ -132,17 +239,6 @@ export class Documents {
     return entry;
   }
 
-  async *rows(id: DocumentId): AsyncIterableIterator<IndexedRow> {
-    const input = createReadStream(join(this.path(id), "index.ndjson"), { encoding: "utf8" });
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) yield JSON.parse(line) as IndexedRow;
-    } finally {
-      lines.close();
-      input.destroy();
-    }
-  }
-
   async page(id: DocumentId, after: number, limit: number): Promise<RowPage> {
     await this.manifest(id);
     const rows: IndexedRow[] = [];
@@ -165,7 +261,7 @@ export class Documents {
       if (span.start < 0 || span.end > manifest.bytes || span.start >= span.end) {
         throw new Error("归档索引范围损坏");
       }
-      return { span, bytes: await this.readSpan(id, span) };
+      return { span, bytes: await this.readSpan(join(this.path(id), "original.csv"), span) };
     }
     throw new RequestError(404, "row_missing", "没有对应的原档索引记录");
   }
@@ -174,8 +270,8 @@ export class Documents {
     return join(this.path(id), "original.csv");
   }
 
-  private async readSpan(id: DocumentId, span: Span): Promise<Buffer> {
-    const file = await open(this.rawPath(id), "r");
+  async readSpan(path: string, span: Span): Promise<Buffer> {
+    const file = await open(path, "r");
     try {
       const bytes = Buffer.allocUnsafe(span.end - span.start);
       let offset = 0;
